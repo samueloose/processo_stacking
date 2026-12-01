@@ -37,6 +37,8 @@ class SirilWorker(QThread):
         self.o = opts
         self.sig = sigmas
         self.steps = []   # lista di (descrizione, [comandi siril], funzione di pulizia o None)
+        self.reg_prefix = None
+        self.reg_stats = None   # (frame in ingresso, frame registrati)
 
     # ---------- utilità ----------
     def path(self, *parts):
@@ -48,6 +50,10 @@ class SirilWorker(QThread):
     def rm_match(self, folder, prefix):
         for f in glob.glob(self.path(folder, f"{prefix}*.fit*")):
             os.remove(f)
+
+    def count_frames(self, prefix):
+        # Frame della sequenza: prefix_00001.fit, prefix_00002.fit, ... (esclude .seq e stack)
+        return len(glob.glob(self.path(LIGHTS_WORK_DIR, f"{prefix}_[0-9]*.fit*")))
 
     def add_step(self, label, commands, cleanup_folder=None, cleanup_match=None):
         cleanup = None
@@ -141,6 +147,7 @@ class SirilWorker(QThread):
             reg = f"register {prefix}"
         self.add_step("Registrazione", [self.cd(LIGHTS_WORK_DIR), reg],
                       cleanup_folder=LIGHTS_WORK_DIR, cleanup_match=prefix)
+        self.reg_prefix = prefix
         prefix = f"r_{prefix}"
 
         out_name = "risultato_mini_test" if o['mini_test'] else "risultato"
@@ -165,11 +172,18 @@ class SirilWorker(QThread):
                 self.status_signal.emit(f"{i + 1}/{total} - {label}")
                 self.siril.log(f">>> {label}...", s.LogColor.SALMON)
                 self.siril.update_progress(label, i / total)
+                is_reg = label == "Registrazione"
+                if is_reg:
+                    frames_in = self.count_frames(self.reg_prefix)
                 for c in commands:
                     try:
                         self.siril.cmd(c)
                     except s.CommandError as e:
                         raise Exception(f"Passo '{label}' fallito sul comando:\n{c}\n\n{e}") from e
+                if is_reg:
+                    # Conteggio prima della pulizia, che cancella i frame di input
+                    frames_ok = self.count_frames(f"r_{self.reg_prefix}")
+                    self.reg_stats = (frames_in, frames_ok)
                 if cleanup:
                     cleanup()
 
@@ -182,6 +196,11 @@ class SirilWorker(QThread):
                 saved = sorted(glob.glob(self.path(f"{out_name}.fit*")))
                 where = saved[0] if saved else self.path(out_name)
                 msg = f"Stacking completato!\nImmagine finale salvata in:\n{where}"
+                if self.reg_stats is not None:
+                    frames_in, frames_ok = self.reg_stats
+                    scartati = frames_in - frames_ok
+                    msg += (f"\n\nRegistrazione: {frames_ok} frame su {frames_in} registrati e usati nello stacking"
+                            f"\nFrame scartati: {scartati}")
             self.siril.log(msg, s.LogColor.GREEN)
             self.finished_signal.emit(msg)
         except Exception as e:
